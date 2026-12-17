@@ -1,0 +1,185 @@
+#!/opt/homebrew/bin/python3 -I
+"""Host-side status bridge for one wm-task sandbox.
+
+Reads the guest's one-word status file over a host-started `sbx exec` stream
+and shows it on the host tmux pane through workmux's explicit status target.
+Data flows guest -> host only: the guest never runs anything on the host, and
+everything it sends is treated as untrusted. Only the words below are accepted;
+the pane is the one wm-task passed in, never anything the guest says.
+
+Usage: wm-task-status SANDBOX PANE_ID TMUX_SOCKET
+"""
+import fcntl,json,os,re,selectors,signal,subprocess,sys,time
+from pathlib import Path
+
+os.umask(0o077)
+home=Path.home()
+os.environ['PATH']=f'{home}/.local/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin'
+os.environ['SSH_AUTH_SOCK']='/dev/null'
+
+ALLOWED={b'working',b'waiting',b'done',b'clear'}
+MAX_LINE=32          # longest valid word is 7 bytes; anything longer is junk
+MIN_INTERVAL=0.2     # at most five workmux updates a second, latest wins
+PANE_CHECK=2.0       # how often to check that the host pane still exists
+# GNU tail treats the guest's overlayfs as remote and polls; poll every 0.1 s.
+TAIL=('d="$HOME/.local/state/wm-task"; mkdir -p "$d" && { [ -e "$d/status" ] || : >"$d/status"; } && '
+      # sbx does not stop guest processes when the host client ends, so stop
+      # tail when our stdin closes, which happens however this bridge ends.
+      '{ tail -s 0.1 -n 1 -F "$d/status" 2>/dev/null & t=$!; cat >/dev/null; kill $t; }')
+
+def usage(msg):
+    raise SystemExit(f'wm-task-status: {msg}')
+
+if len(sys.argv)!=4: usage('Usage: wm-task-status SANDBOX PANE_ID TMUX_SOCKET')
+sandbox,pane,socket=sys.argv[1:]
+if not re.fullmatch(r'[a-z0-9][a-z0-9-]{0,62}',sandbox): usage('invalid sandbox name')
+if not re.fullmatch(r'%[0-9]{1,9}',pane): usage('invalid pane id')
+if not (socket.startswith('/') and Path(socket).is_socket()): usage('invalid tmux socket')
+
+statedir=home/'.local/state/wm-task-status'
+statedir.mkdir(parents=True,exist_ok=True)
+log_path=statedir/(sandbox+'.log')
+
+def log(msg):
+    with log_path.open('a') as f:
+        f.write(f'{time.time():.3f} {pane} {msg}\n')
+
+def pane_info():
+    r=subprocess.run(['tmux','-S',socket,'display-message','-p','-t',pane,'#{pane_pid} #{pane_current_command}'],
+                     stdin=subprocess.DEVNULL,capture_output=True,text=True)
+    if r.returncode: return None
+    pid,_,cmd=r.stdout.strip().partition(' ')
+    return pid,cmd
+
+def target_env():
+    return {**os.environ,'WORKMUX_STATUS_BACKEND':'tmux','WORKMUX_STATUS_INSTANCE':socket,
+            'WORKMUX_STATUS_PANE_ID':pane}
+
+def workmux(*args):
+    subprocess.run(['workmux',*args],env=target_env(),stdin=subprocess.DEVNULL,
+                   stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=10)
+
+def sandbox_running():
+    try:
+        boxes=json.loads(subprocess.check_output(['sbx','ls','--json'],stdin=subprocess.DEVNULL,
+                                                 stderr=subprocess.DEVNULL,timeout=15))
+    except Exception:
+        return False
+    return any(b.get('name')==sandbox and b.get('status')=='running' for b in boxes)
+
+# Detach from wm-task, which is about to exec sbx in this pane.
+if os.fork(): os._exit(0)
+os.setsid()
+if os.fork(): os._exit(0)
+devnull=os.open(os.devnull,os.O_RDWR)
+for fd in (0,1,2): os.dup2(devnull,fd)
+log_path.write_text('')
+
+# One bridge per sandbox. A bridge for a closed window exits within PANE_CHECK,
+# so a relaunch waits for it rather than racing it.
+lock=open(statedir/(sandbox+'.lock'),'w')
+first=pane_info()
+if not first: sys.exit()
+pane_pid=first[0]
+while True:
+    try:
+        fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB); break
+    except BlockingIOError:
+        time.sleep(0.5)
+        info=pane_info()
+        if not info or info[0]!=pane_pid: sys.exit()
+
+# Register only once the pane's foreground is sbx: workmux records the
+# foreground command and drops the agent when it later changes.
+deadline=time.monotonic()+60
+while True:
+    info=pane_info()
+    if not info or info[0]!=pane_pid: sys.exit()
+    if info[1]=='sbx': break
+    if time.monotonic()>deadline: log('pane never ran sbx'); sys.exit()
+    time.sleep(0.1)
+workmux('register-agent')
+log('registered')
+
+stream=None
+def stop_stream():
+    global stream
+    if stream and stream.poll() is None:
+        stream.terminate()
+        try: stream.wait(5)
+        except subprocess.TimeoutExpired: stream.kill(); stream.wait()
+    stream=None
+
+def forget():
+    # Drop this pane's workmux record. A record that outlives its tmux server
+    # becomes a `workmux resurrect` candidate, and resurrect would reopen the
+    # worktree with the default layout, i.e. an unsandboxed agent on the host.
+    # Only a record for exactly this server, pane and pane process is removed.
+    agents=home/'.local/state/workmux/agents'
+    for f in agents.glob('tmux__*.json'):
+        try:
+            d=json.loads(f.read_text()); k=d['pane_key']
+            if (k.get('backend'),os.path.realpath(k.get('instance','')),k.get('pane_id'),str(d.get('pane_pid')))==\
+               ('tmux',os.path.realpath(socket),pane,pane_pid):
+                f.unlink(); log(f'forgot {f.name}')
+        except Exception:
+            continue
+
+def shutdown(*_):
+    stop_stream(); forget(); sys.exit()
+signal.signal(signal.SIGTERM,shutdown)
+signal.signal(signal.SIGHUP,shutdown)
+
+last=None; pending=None; applied_at=0.0; rejected=0
+buf=b''; overflow=False
+next_check=time.monotonic()+PANE_CHECK
+backoff=1.0; reconnect_at=0.0
+sel=selectors.DefaultSelector()
+
+while True:
+    now=time.monotonic()
+    if now>=next_check:
+        info=pane_info()
+        if not info or info[0]!=pane_pid:
+            log(f'pane gone; rejected={rejected}'); shutdown()
+        next_check=now+PANE_CHECK
+    if stream is None and now>=reconnect_at:
+        # sbx exec starts a stopped sandbox; never do that on our own.
+        if sandbox_running():
+            stream=subprocess.Popen(['sbx','exec','--no-progress','-i',sandbox,'sh','-c',TAIL],
+                                    stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL)
+            os.set_blocking(stream.stdout.fileno(),False)
+            sel.register(stream.stdout,selectors.EVENT_READ)
+            buf=b''; overflow=False
+            log('stream open')
+        else:
+            reconnect_at=now+backoff; backoff=min(backoff*2,10)
+    timeout=max(0.0,min(next_check,reconnect_at if stream is None else next_check)-time.monotonic())
+    if pending is not None:
+        timeout=min(timeout,max(0.0,applied_at+MIN_INTERVAL-time.monotonic()))
+    if stream is None:
+        time.sleep(timeout); events=[]
+    else:
+        events=sel.select(timeout)
+    for key,_ in events:
+        try: chunk=os.read(key.fd,4096)
+        except BlockingIOError: continue
+        if not chunk:
+            sel.unregister(key.fileobj); stop_stream()
+            reconnect_at=time.monotonic()+backoff; backoff=min(backoff*2,10)
+            log('stream closed'); break
+        backoff=1.0
+        buf+=chunk
+        *lines,buf=buf.split(b'\n')
+        for line in lines:
+            if overflow: overflow=False; rejected+=1; continue
+            word=line.strip()
+            if word in ALLOWED: pending=word.decode()
+            elif word: rejected+=1
+        if len(buf)>MAX_LINE: buf=b''; overflow=True
+    if pending is not None and time.monotonic()>=applied_at+MIN_INTERVAL:
+        word,pending=pending,None
+        if word!=last:
+            workmux('set-window-status',word)
+            applied_at=time.monotonic(); last=word
+            log(f'applied {word}')

@@ -1,0 +1,193 @@
+#!/opt/homebrew/bin/python3 -I
+"""Host-only Workmux / Docker Sandboxes launcher."""
+import hashlib,json,os,re,shlex,subprocess,sys,tempfile
+from pathlib import Path
+os.umask(0o077)
+home = Path.home()
+os.environ['PATH']=f'{home}/.local/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin'
+os.environ['SSH_AUTH_SOCK']='/dev/null'
+config = home/'.config/wm-task'
+layout = str(home/'.config/workmux/task.yaml')
+state = home/'.local/share/wm-task'
+projects = json.loads((config/'projects.json').read_text())
+def out(*args):
+    return subprocess.check_output(args,text=True).strip()
+def run(*args):
+    subprocess.run(args,check=True)
+def require(cond,msg):
+    if not cond: raise SystemExit(msg)
+def git(*args):
+    return out('git','-C',root,*args)
+def info(path):
+    return json.loads((path/'task.json').read_text())
+def lookup(p):
+    for d in state.glob('task-*'):
+        if (d/'task.json').exists() and info(d)['tree']==str(p):
+            return d
+def project(p):
+    for folder in projects:
+        if p.is_relative_to(folder): return folder
+    for d in state.glob('task-*'):
+        if (d/'task.json').exists() and p.is_relative_to(info(d)['tree']):
+            return info(d)['root']
+    return out('git','rev-parse','--path-format=absolute','--git-common-dir').removesuffix('/.git')
+
+def secure():
+    require(out('sbx','settings','get','ssh.agentForwardingEnabled')=='false','Disable sbx SSH forwarding and restart sandboxd')
+    require(not out('sbx','settings','get','ssh.agentSocketPath'),'Fixed host SSH agent configured')
+    secrets=json.loads(out('sbx','secret','ls','--global','--json'))
+    require(not secrets['custom_secrets'] and not secrets['env_only_count'] and
+            all(s['name'] in ('openai','anthropic') for s in secrets['secrets']),
+            'Review global sbx credentials before launching tasks')
+def start(name,agent):
+    require(re.fullmatch('[a-z0-9][a-z0-9-]{0,47}',name),'Use 1–48 lowercase letters, digits or hyphens, starting with a letter or digit')
+    require(root in projects,'Register this project in ~/.config/wm-task/projects.json first')
+    os.chdir(root)
+    secure()
+    tree=Path(root+'__worktrees')/name
+    d=lookup(tree)
+    if d:
+        require(info(d)['root']==root and tree.is_dir(),'Task path changed')
+        os.execlp('workmux','workmux','open','--config',layout,'--',name)
+    require(not tree.exists() and not tree.is_symlink() and tree.resolve()==tree,'Existing or redirected path. Use the existing Workmux open menu.')
+    require(git('config','--default=false','--bool','commit.gpgsign')=='false','Signing required. Use a host signing workflow for this project.')
+    if agent=='pick':
+        choice=subprocess.run(['/opt/homebrew/bin/fzf','--disabled','--layout=reverse','--info=hidden',
+            '--prompt=Agent > ','--bind=1:first+accept,2:last+accept','--no-multi'],
+            input='1  Codex\n2  Claude\n',text=True,stdout=subprocess.PIPE,
+            env={**os.environ,'FZF_DEFAULT_OPTS':'','FZF_DEFAULT_OPTS_FILE':''})
+        if choice.returncode in (1,130): return
+        choice.check_returncode()
+        agent=choice.stdout.split()[-1].lower()
+    require(agent in ('claude','codex'),'Choose claude or codex')
+    creation_layout=str(home/'.config/workmux/task-claude.yaml') if agent=='claude' else layout
+    run('workmux','add','--no-hooks','--no-file-ops','--config',creation_layout,'--',name)
+
+def initialize(tree,agent):
+    name=tree.name
+    require(tree==Path(root+'__worktrees')/name and root in projects,'Unexpected checkout')
+    require(out('git','branch','--show-current')==name,'Unexpected branch')
+    pointer=(tree/'.git').read_text().strip()
+    target=git('rev-parse','--absolute-git-dir')+'/worktrees/'+name
+    require(pointer=='gitdir: '+target,'Unexpected linked worktree pointer')
+    sandbox='task-'+hashlib.sha256(str(tree).encode()).hexdigest()[:20]
+    d=state/sandbox
+    require(not d.exists(),'Task metadata already exists')
+    with tempfile.TemporaryDirectory(dir=state) as temp:
+        meta=Path(temp)/'git'
+        run('git','clone','-q','--bare','--no-local','--single-branch','--no-tags','-b',name,root,meta)
+        def local(*args):
+            run('git','--git-dir',meta,*args)
+        local('remote','remove','origin')
+        local('remote','add','origin','https://github.com/'+projects[root]['repo']+'.git')
+        for k in ('user.name','user.email'):
+            local('config',k,git('config','--get',k))
+        local('config','core.bare','false')
+        local('config','credential.https://github.com.helper','!gh auth git-credential')
+        local('--work-tree',tree,'read-tree','HEAD')
+        (Path(temp)/'task.json').write_text(json.dumps(dict(root=root,tree=str(tree),target=target,agent=agent)))
+        os.rename(temp,d)
+    return d
+
+def label_task(pane,tree):
+    # Keep Workmux's real window name for switching and closing.
+    label=tree.name
+    require(re.fullmatch('[a-z0-9][a-z0-9-]{0,47}',tree.name),'Unexpected task name')
+    fmt='#I:'+label+'#{?window_flags,#{window_flags}, }'
+    run('tmux','select-pane','-t',pane,'-T',label)
+    # The guest controls its own tmux; keep it from retitling the host pane,
+    # whose title workmux shows on the dashboard.
+    run('tmux','set-option','-p','-t',pane,'allow-set-title','off')
+    for option in ('window-status-format','window-status-current-format'):
+        run('tmux','set-option','-w','-t',pane,option,fmt)
+    session=out('tmux','display-message','-p','-t',pane,'#{session_id}')
+    current=int(out('tmux','display-message','-p','-t',pane,'#{status-left-length}'))
+    if current==10:
+        run('tmux','set-option','-t',session,'status-left-length','40')
+
+def status_bridge(sandbox,pane):
+    # Status flows out of the guest only; the bridge reads it and marks this pane.
+    socket=os.environ.get('TMUX','').split(',')[0]
+    if subprocess.run([str(home/'.local/bin/wm-task-status'),sandbox,pane,socket]).returncode:
+        print('Status bridge did not start; the dashboard will not show this agent',flush=True)
+
+def launch(tree,requested):
+    require(requested in ('claude','codex'),'Invalid agent')
+    d=lookup(tree) or initialize(tree,requested)
+    task=info(d)
+    agent=task.get('agent','codex')
+    require(agent in ('claude','codex'),'Unexpected saved agent')
+    name=d.name
+    secure()
+    require(task['root']==root and root in projects and tree.resolve()==tree and
+            not (tree/'.git').is_symlink() and (tree/'.git').read_text().strip()=='gitdir: '+task['target'] and
+            (d/'git').resolve()==d/'git','Task paths changed')
+    mounts=[(str(tree),str(tree),False),(str(tree/'.git'),str(tree/'.git'),True),(str(d/'git'),task['target'],False)]
+    if not any(s['name']==name for s in json.loads(out('sbx','ls','--json'))):
+        run('sbx','create','--pull','missing','--skills','off','--static-mcp','none',*(['--deny-network','api.anthropic.com'] if agent=='codex' else ['--deny-network','api.openai.com','--deny-network','chatgpt.com']),
+            '--name',name,agent,tree,str(tree/'.git')+':ro',str(d/'git')+':'+task['target'])
+    spec=json.loads(out('sbx','inspect',name,'--json'))
+    require(spec['agent']==agent and not spec['mcp_servers'] and spec['mcp_mode']=='static' and
+            [(m['host_path'],m['container_target'],m['read_only']) for m in spec['host_mounts']]==mounts,'Unexpected sandbox configuration')
+    project_cfg=projects[root]
+    if project_cfg.get('auth')=='pat':
+        command=shlex.join([str(home/'.local/bin/wm-token-setup'),'resolve',root,str(project_cfg['id'])])
+        refresh='10m'
+    else:
+        command=shlex.join(['/opt/homebrew/bin/python3','-I',str(config/'issue.py'),root])
+        refresh='45m'
+    run('sbx','secret','set','github','--sandbox',name,'--force','--command',command,'--refresh',refresh,'--no-verify')
+    guest=['sbx','exec','--no-progress',name]
+    run(*guest,'sh','-ec','if ssh-add -l >/dev/null 2>&1; then echo "SSH agent accessible"; exit 1; fi; git status -sb')
+    print('Sandbox',name,agent,flush=True)
+    subprocess.run(['sbx','exec','--no-progress','-i','-u','root',name,'python3','-I','-',agent],
+                   input=(config/'status-hooks.py').read_text(),text=True,check=True)
+    if os.environ.get('TMUX_PANE'):
+        label_task(os.environ['TMUX_PANE'],tree)
+        status_bridge(name,os.environ['TMUX_PANE'])
+    if agent=='claude':
+        resume=subprocess.run([*guest,'sh','-c','find "${CLAUDE_CONFIG_DIR:-$HOME/.claude}/projects" -name "*.jsonl" 2>/dev/null | grep -q .']).returncode==0
+        cmd='exec claude' + (' --continue' if resume else '')
+    else:
+        resume=subprocess.run([*guest,'sh','-c','find "$CODEX_HOME/sessions" -name "*.jsonl" 2>/dev/null | grep -q .']).returncode==0
+        # A local sbx run may leave its previous Codex process detached on window close.
+        # Reconnect to the same guest PTY instead of starting concurrent writers.
+        run(*guest,'sh','-ec', """f="$CODEX_HOME/config.toml"
+if ! grep -q '^check_for_update_on_startup' "$f"; then
+    sed -i '1i check_for_update_on_startup = false' "$f"
+    fi""")
+        cmd='exec codex'  + (' resume --last' if resume else '')
+    os.execlp('sbx','sbx','exec','--no-progress','-it','-e','TERM=xterm-256color',name,
+              'tmux','-L','wm','new-session','-A','-D','-s','task',cmd,
+              ';','set-option','-t','task','status','off')
+
+def collect(name):
+    require(re.fullmatch('[a-z0-9][a-z0-9-]{0,47}',name),'Invalid name')
+    tree=Path(root+'__worktrees')/name
+    d=lookup(tree)
+    require(d and info(d)['root']==root and root in projects,'Unknown task')
+    secure()
+    os.chdir(root)
+    with tempfile.TemporaryDirectory(dir=state) as tmp:
+        bundle=Path(tmp)/'snapshot.bundle'
+        with bundle.open('wb') as stream:
+            subprocess.run(['sbx','exec','--no-progress',d.name,'git','bundle','create','-','HEAD'],
+                           stdout=stream,check=True)
+        ref='refs/wm-review/'+name
+        run('git','-c','fetch.fsckObjects=true','-c','protocol.allow=never','-c','protocol.file.allow=always',
+            'fetch','--no-tags','--no-recurse-submodules','--no-write-fetch-head',bundle,'+HEAD:'+ref)
+        print('Review with git log --oneline HEAD..'+ref+' and git diff HEAD...'+ref)
+
+
+cwd=Path.cwd()
+action=sys.argv[1]
+if action=='lookup':
+    d=lookup(Path(sys.argv[2]))
+    if not d: sys.exit(1)
+    print(d.name)
+    sys.exit()
+root=project(cwd)
+if action=='launch': launch(cwd,sys.argv[2] if len(sys.argv)>2 else 'codex')
+elif action=='collect': collect(sys.argv[2])
+elif action=='start': start(sys.argv[2],sys.argv[3] if len(sys.argv)>3 else 'codex')
+else: sys.exit('Usage: wm-task start TASK [codex|claude]')

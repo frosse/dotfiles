@@ -1,2 +1,10 @@
-.emacs.d/myconfig.el
-.config/nvim/plugged
+.DS_Store
+__pycache__/
+*.pyc
+
+# Machine-local and secret files. They live next to stowed files and must
+# never be committed.
+.gitconfig.local
+wm-task/.config/wm-task/projects.json
+wm-task/.config/wm-task/app.json
+wm-task/.config/wm-task/app.pem
