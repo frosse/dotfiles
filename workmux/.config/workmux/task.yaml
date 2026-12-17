@@ -1,0 +1,3 @@
+panes:
+  - command: '"$HOME/.local/bin/wm-task" launch'
+    focus: true

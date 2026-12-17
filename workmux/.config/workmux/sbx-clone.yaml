@@ -1,0 +1,4 @@
+panes:
+  - command: '"$HOME/scripts/workmux-sbx-clone.sh"'
+    focus: true
+  - split: horizontal

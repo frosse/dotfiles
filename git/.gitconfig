@@ -1,0 +1,16 @@
+# Name and email live in ~/.gitconfig.local, which is not in this repo:
+#   [user]
+#   	name = ...
+#   	email = ...
+[include]
+	path = ~/.gitconfig.local
+[init]
+	defaultBranch = Main
+[core]
+	excludesfile = ~/.gitignore_global
+[difftool "sourcetree"]
+	cmd = opendiff \"$LOCAL\" \"$REMOTE\"
+	path = 
+[mergetool "sourcetree"]
+	cmd = /Applications/Sourcetree.app/Contents/Resources/opendiff-w.sh \"$LOCAL\" \"$REMOTE\" -ancestor \"$BASE\" -merge \"$MERGED\"
+	trustExitCode = true
